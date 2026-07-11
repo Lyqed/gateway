@@ -226,6 +226,64 @@ export const transformAI21AdditionalModelRequestFields = (
   return additionalModelRequestFields;
 };
 
+/**
+ * Resolves the STS session tags for an AssumeRole call. Tags from provider
+ * options (an object in config form, a JSON string in header form) are merged
+ * with tags pinned by the gateway operator through the
+ * AWS_BEDROCK_SESSION_TAGS environment variable (a JSON object). Operator
+ * tags win on key collision, so deployment-pinned attribution cannot be
+ * overridden per request.
+ */
+export function resolveSessionTags(
+  c: Context,
+  providerOptions: Options
+): Record<string, string> | undefined {
+  const requestTags = parseSessionTags(
+    providerOptions.awsSessionTags,
+    'awsSessionTags'
+  );
+  const operatorTags = parseSessionTags(
+    env(c).AWS_BEDROCK_SESSION_TAGS,
+    'AWS_BEDROCK_SESSION_TAGS'
+  );
+  const merged = { ...requestTags, ...operatorTags };
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function parseSessionTags(
+  value: Record<string, string> | string | undefined,
+  source: string
+): Record<string, string> {
+  if (!value) return {};
+  if (typeof value !== 'string') return value;
+  try {
+    const parsed = JSON.parse(value);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      Object.values(parsed).every((v) => typeof v === 'string')
+    ) {
+      return parsed;
+    }
+  } catch (e) {
+    // invalid JSON falls through to the error below
+  }
+  throw new GatewayError(
+    `${source} must be a JSON object mapping string keys to string values`
+  );
+}
+
+function sessionTagsQuery(sessionTags: Record<string, string>): string {
+  return Object.entries(sessionTags)
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(
+      ([key, value], index) =>
+        `&Tags.member.${index + 1}.Key=${encodeURIComponent(key)}&Tags.member.${index + 1}.Value=${encodeURIComponent(value)}`
+    )
+    .join('');
+}
+
 export async function getAssumedRoleCredentials(
   c: Context,
   awsRoleArn: string,
@@ -235,9 +293,16 @@ export async function getAssumedRoleCredentials(
     accessKeyId: string;
     secretAccessKey: string;
     sessionToken?: string;
-  }
+  },
+  sessionTags?: Record<string, string>
 ) {
-  const cacheKey = `${awsRoleArn}/${awsExternalId}/${awsRegion}`;
+  // Session tags are part of the assumed identity: sessions with different
+  // tags must not share cached credentials, or spend would be attributed to
+  // the wrong tags. Tag-less callers keep the exact previous cache key.
+  const tagsKeySegment = sessionTags
+    ? `/${JSON.stringify(Object.entries(sessionTags).sort())}`
+    : '';
+  const cacheKey = `${awsRoleArn}/${awsExternalId}/${awsRegion}${tagsKeySegment}`;
   const getFromCacheByKey = c.get('getFromCacheByKey');
   const putInCacheWithValue = c.get('putInCacheWithValue');
 
@@ -282,7 +347,7 @@ export async function getAssumedRoleCredentials(
   const date = new Date();
   // YYYYMMDD; RoleSessionName is visible in CloudTrail and the CUR's line-item identity
   const sessionName = date.toISOString().slice(0, 10).replace(/-/g, '');
-  const url = `https://${hostname}?Action=AssumeRole&Version=2011-06-15&RoleArn=${awsRoleArn}&RoleSessionName=${sessionName}${awsExternalId ? `&ExternalId=${awsExternalId}` : ''}`;
+  const url = `https://${hostname}?Action=AssumeRole&Version=2011-06-15&RoleArn=${awsRoleArn}&RoleSessionName=${sessionName}${awsExternalId ? `&ExternalId=${awsExternalId}` : ''}${sessionTags ? sessionTagsQuery(sessionTags) : ''}`;
   const urlObj = new URL(url);
   const requestHeaders = { host: hostname };
   const options = {
@@ -390,6 +455,9 @@ export async function providerAssumedRoleCredentials(
   c: Context,
   providerOptions: Options
 ) {
+  // Resolved outside the try below so an invalid session tags value surfaces
+  // its own error instead of the generic assume-role failure.
+  const sessionTags = resolveSessionTags(c, providerOptions);
   try {
     // Assume the role in the source account
     const sourceRoleCredentials = await getAssumedRoleCredentials(
@@ -403,7 +471,9 @@ export async function providerAssumedRoleCredentials(
       throw new Error('Server Error while assuming internal role');
     }
 
-    // Assume role in destination account using temporary creds obtained in first step
+    // Assume role in destination account using temporary creds obtained in first step.
+    // Session tags ride this hop: the resulting session is the one that signs
+    // Bedrock calls, so its tags are what reach Cost Explorer and the CUR.
     const { accessKeyId, secretAccessKey, sessionToken } =
       (await getAssumedRoleCredentials(
         c,
@@ -414,7 +484,8 @@ export async function providerAssumedRoleCredentials(
           accessKeyId: sourceRoleCredentials.accessKeyId,
           secretAccessKey: sourceRoleCredentials.secretAccessKey,
           sessionToken: sourceRoleCredentials.sessionToken,
-        }
+        },
+        sessionTags
       )) || {};
     providerOptions.awsAccessKeyId = accessKeyId;
     providerOptions.awsSecretAccessKey = secretAccessKey;

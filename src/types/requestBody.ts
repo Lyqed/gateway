@@ -91,6 +91,13 @@ export interface Options {
   awsAuthType?: string;
   awsRoleArn?: string;
   awsExternalId?: string;
+  /**
+   * STS session tags attached to the AssumeRole call, for cost attribution:
+   * once activated as cost allocation tags, they appear in Cost Explorer and
+   * the AWS Cost & Usage Report. An object in config form, or a JSON string
+   * in header form. Requires sts:TagSession in the role's trust policy.
+   */
+  awsSessionTags?: Record<string, string> | string;
   awsS3Bucket?: string;
   awsS3ObjectKey?: string;
   awsBedrockModel?: string;

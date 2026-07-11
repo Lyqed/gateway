@@ -890,6 +890,7 @@ export function constructConfigFromRequestHeaders(
     awsRoleArn: requestHeaders[`x-${POWERED_BY}-aws-role-arn`],
     awsAuthType: requestHeaders[`x-${POWERED_BY}-aws-auth-type`],
     awsExternalId: requestHeaders[`x-${POWERED_BY}-aws-external-id`],
+    awsSessionTags: requestHeaders[`x-${POWERED_BY}-aws-session-tags`],
     awsS3Bucket: requestHeaders[`x-${POWERED_BY}-aws-s3-bucket`],
     awsS3ObjectKey:
       requestHeaders[`x-${POWERED_BY}-aws-s3-object-key`] ||
@@ -1142,6 +1143,10 @@ export function constructConfigFromRequestHeaders(
       'integrationDetails',
       'virtualKeyDetails',
       'cb_config',
+      // Session tag keys are user-chosen strings that must reach STS verbatim;
+      // camel-casing them would corrupt the cost-allocation keys in the bill.
+      'aws_session_tags',
+      'awsSessionTags',
     ]) as any;
   }
 
